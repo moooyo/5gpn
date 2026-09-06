@@ -280,10 +280,11 @@ cert_role_ctl_candidate_is_recoverable() { # <role> <candidate>
     dir_gid="$(publication_fs_gid "$candidate")" || return 1
     mode="$(publication_fs_mode "$candidate")" || return 1
     publication_fs_find_entries entries "$candidate" -mindepth 1 -maxdepth 1 || return 1
-    if [[ "$dir_gid" == "$expected_root_gid" ]]; then
-        [[ "$mode" == 700 && "${#entries[@]}" == 0 ]]
-        return
+    if [[ "$dir_gid" == "$expected_root_gid" && "$mode" == 700 && "${#entries[@]}" == 0 ]]; then
+        return 0
     fi
+    # Root and role GIDs coincide in containers. A matching root GID alone
+    # cannot distinguish preclaim residue from an interrupted role candidate.
     cert_role_ctl_gid_is_allowed "$role" "$dir_gid" || return 1
     [[ "$mode" == 700 || "$mode" == 750 ]] || return 1
     (( ${#entries[@]} <= 2 )) || return 1

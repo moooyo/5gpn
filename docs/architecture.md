@@ -942,16 +942,16 @@ anything beneath it. `5gpn/importrule_test.go` enforces this by walking
 
 The rule exists because the fork's cost is not the size of `5gpn/` — it is how
 many upstream-owned files carry a 5gpn-shaped change, since those are what a
-rebase must reconcile. All runtime 5gpn-specific upstream edits remain
-concentrated in two files: `tunnel/tunnel.go` owns the capture and
-reviewed-routing hooks, while `hub/hub.go` starts the subsystems and propagates
-critical startup failure. `main.go` dispatches the offline `5gpn-nodes` command
-and the internal extension worker mode into the root `5gpn` façade. Both are
-same-binary one-shot modes; neither starts a service or owns durable runtime
-state. Runtime authorization and fail-fast startup made
-the former twelve-line count obsolete; keep these file boundaries rather than
-preserving a misleading fixed line budget. The supporting bookkeeping remains
-in fork-owned files.
+rebase must reconcile. The runtime integration includes `tunnel/tunnel.go`
+capture and reviewed-routing hooks, `hub/hub.go` startup, and controller,
+executor, listener, certificate, and updater seams that enforce managed
+configuration and lifecycle boundaries. `main.go` dispatches offline management
+commands and the internal extension worker mode into the root `5gpn` façade.
+These are same-binary one-shot modes; none starts a service or owns a second
+durable runtime state. Keep each upstream seam explicit and review its purpose
+when synchronizing the fork. The import rule protects the façade boundary; it
+is not a count of upstream files changed or proof that only two files require
+reconciliation.
 
 Two other categories of change exist against upstream and are deliberately not
 counted, because counting them would make the number mean something else.
@@ -1143,6 +1143,11 @@ transitioning unit rejects configuration instead of being described as an
 operator stop.
 
 `config.yaml` remains fully operator-owned.
+Its fresh/reset publisher requires successful synchronization of the candidate,
+the complete previous-file backup and its directory entry before replacement.
+A failed directory synchronization after the rename reports
+`committed-undurable`, preserves the visible new file and backup, and does not
+request a restart or report success.
 The installer never renders the `dns.json` gateway into that file as an
 `IP-CIDR` rule. At startup the Core derives a dynamic anti-loop guard from the
 installation-owned gateway and applies it only to private 5gpn system and
@@ -1168,6 +1173,28 @@ UID/GID is therefore part of both Docker volume ABIs and may not drift between
 image tags. A container-runtime-v1 data volume, extra `dns.env` keys, a flat UI
 tree, or retired document schemas are unsupported footprints rejected
 unchanged rather than automatic migration inputs.
+
+Runtime-affecting configure publication also has a persistent boundary at
+`/etc/5gpn/.configure-publication`. Before the first durable credential,
+certificate, or coordinate write, the locked and quiesced transaction writes
+its confirmed six target coordinates, source environment and DNS hashes,
+operator YAML hash, and required effects. The intent contains no credential,
+old document, process identity, or rollback payload. Its private staging files
+and final record block ordinary service starts and every non-configure mutation,
+including after `/run` has been lost across a reboot.
+
+An interrupted final intent is completed only by `5gpn configure`. The installed
+Core still validates all current documents. Recovery accepts only the original
+or complete target environment, the original or target gateway, and unchanged
+operator YAML; it preserves all other validated DNS state. It then keeps the
+service inactive and repeats the recorded certificate/profile effects even if
+`dns.env` already has the target. It never resurrects a previous systemd job.
+The intent is cleared durably only after the target environment, DNS state,
+certificate roles, and required profile domain/address agree. Recovery leaves
+the service stopped for an explicit operator start. A known pre-commit failure
+in the original invocation may instead prove the source hashes unchanged, clear
+its intent, and release only its original job. A staging file alone never
+authorizes replay and does not cancel a still-valid pre-publication job.
 
 ## Operator TUI
 

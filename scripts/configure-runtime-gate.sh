@@ -16,6 +16,14 @@ GATE_RELEASE=${LOCK_ROOT}/configure-runtime-gate.release
 GATE_UNIT=5gpn-mihomo.service
 GATE_MAX_WAIT_SECONDS=2100
 UI_VALIDATOR=/opt/5gpn/scripts/ui-generation.sh
+PUBLICATION_ROOT=/etc/5gpn
+
+publication_is_complete() {
+    local path
+    for path in "$PUBLICATION_ROOT/.configure-publication" "$PUBLICATION_ROOT"/.configure-publication.*; do
+        [[ ! -e "$path" && ! -L "$path" ]] || return 1
+    done
+}
 
 plain_root_file_is_safe() {
     local path="$1" mode="$2"
@@ -224,6 +232,8 @@ wait_for_release() {
         gate_record_identity_is_current \
             || die "the gate ownership record changed while start was blocked"
         if release_matches_gate; then
+            publication_is_complete \
+                || die "persistent configure publication is incomplete; run '5gpn configure'"
             exec 3<&-
             exit 0
         fi
@@ -244,10 +254,14 @@ main() {
     case "$1" in
         wait)
             if [[ ! -e "$LOCK_ROOT" && ! -L "$LOCK_ROOT" ]]; then
+                publication_is_complete \
+                    || die "persistent configure publication is incomplete; run '5gpn configure'"
                 exit 0
             fi
             lock_root_is_safe || die "the private runtime directory is unsafe"
             if [[ ! -e "$GATE_RECORD" && ! -L "$GATE_RECORD" ]]; then
+                publication_is_complete \
+                    || die "persistent configure publication is incomplete; run '5gpn configure'"
                 [[ ! -e "$GATE_ACK" && ! -L "$GATE_ACK" \
                    && ! -e "$GATE_JOB" && ! -L "$GATE_JOB" \
                    && ! -e "$GATE_RELEASE" && ! -L "$GATE_RELEASE" ]] \
@@ -261,6 +275,8 @@ main() {
             validate_current_ui
             ;;
         assert-clear)
+            publication_is_complete \
+                || die "persistent configure publication is incomplete; run '5gpn configure'"
             if [[ ! -e "$LOCK_ROOT" && ! -L "$LOCK_ROOT" ]]; then
                 exit 0
             fi

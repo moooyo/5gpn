@@ -129,11 +129,28 @@ grep -Fq 'request_is_current || return 3' "$INTERCEPT" \
     CERT_ROOT="$TMP/cert"
     UI_DIR="$TMP/ui"
     UI_SOURCE="$TMP/ui-source"
-    UI_GENERATION_HELPER="$ROOT/scripts/ui-generation.sh"
-    PUBLICATION_FS_HELPER="$ROOT/scripts/publication-fs.sh"
-    CERT_ROLE_HELPER="$ROOT/scripts/cert-role-ctl.sh"
+    HELPER_FIXTURE="$TMP/helpers"
+    UI_GENERATION_HELPER="$HELPER_FIXTURE/ui-generation.sh"
+    PUBLICATION_FS_HELPER="$HELPER_FIXTURE/publication-fs.sh"
+    CERT_ROLE_HELPER="$HELPER_FIXTURE/cert-role-ctl.sh"
     IOSGEN="$TMP/gen-ios-profile.sh"
     LOCK_FILE="$TMP/public.lock"
+
+    # Model installed helper metadata explicitly. A checkout created under a
+    # group-writable umask is source material, not the trusted installed tree.
+    mkdir "$HELPER_FIXTURE"
+    chmod 0700 "$HELPER_FIXTURE"
+    for helper in ui-generation.sh publication-fs.sh cert-role-ctl.sh; do
+        install -m 0755 "$ROOT/scripts/$helper" "$HELPER_FIXTURE/$helper"
+    done
+    ( load_cert_role_helpers ) || fail "safe installed helper fixtures were rejected"
+    for helper in "$PUBLICATION_FS_HELPER" "$CERT_ROLE_HELPER"; do
+        chmod 0775 "$helper"
+        if ( load_cert_role_helpers ); then
+            fail "group-writable installed helper was accepted: $(basename -- "$helper")"
+        fi
+        chmod 0755 "$helper"
+    done
 
     printf '%s\n' \
         'DNS_BASE_DOMAIN=example.test' \

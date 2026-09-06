@@ -27,6 +27,7 @@ if [[ "${EUID:-$(id -u)}" != 0 ]]; then
 fi
 
 LOCK_ROOT="$TMP/run/5gpn"
+PUBLICATION_ROOT="$TMP/config"
 mkdir -p "$LOCK_ROOT"
 chmod 0700 "$LOCK_ROOT"
 HELPER="$TMP/configure-runtime-gate.sh"
@@ -42,6 +43,7 @@ fi
 VALIDATOR
 chmod 0755 "$VALIDATOR"
 sed -e "s|^LOCK_ROOT=/run/5gpn$|LOCK_ROOT=$LOCK_ROOT|" \
+    -e "s|^PUBLICATION_ROOT=/etc/5gpn$|PUBLICATION_ROOT=$PUBLICATION_ROOT|" \
     -e "s|^UI_VALIDATOR=/opt/5gpn/scripts/ui-generation.sh$|UI_VALIDATOR=$VALIDATOR|" \
     "$SOURCE" > "$HELPER"
 chmod 0755 "$HELPER"
@@ -221,6 +223,7 @@ pass "an exact PID1 stop job cleanly terminates the gate helper"
     # shellcheck source=../install.sh
     source "$ROOT/install.sh"
     collector_root="$TMP/collector"
+    CONF_DIR="$collector_root/config"
     private="$collector_root/private"
     mkdir -p "$private"
     chmod 0700 "$private"
