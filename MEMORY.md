@@ -345,6 +345,20 @@ Update the status and the normative documentation when an implementation lands.
   revalidated plain entries, makes content removal durable before deleting the
   ownership marker, and resumes only strictly valid partial or empty
   tombstones. A GC interruption never leaves a half-deleted formal generation.
+- Runtime-affecting configure publication persists its confirmed target and
+  required effects in `/etc/5gpn/.configure-publication` before any durable
+  credential or runtime-input write. This bounded private intent has source
+  hashes and coordinates only, never old documents or systemd process identity.
+  Its presence blocks ordinary starts after reboot and other mutating entry
+  points. `5gpn configure` validates the current files and completes that target
+  while keeping the service stopped; it does not infer a no-op from an already
+  updated environment or resurrect an old job. Only complete target validation
+  and durable intent removal permit a later explicit start. Normal provably
+  uncommitted failures retain the original job's restoration semantics.
+- Fresh/reset operator YAML publication must not ignore synchronization errors.
+  Candidate and complete backup durability precede replacement. A failure after
+  replacement reports `committed-undurable`, preserves the new file and backup,
+  and requests no restart or automatic rollback.
 - Public certificate role validation, staging, pointer commit, and protected
   cleanup have one installed implementation. `cert-role-ctl.sh` consumes the
   shared `publication-fs.sh` mount and durability primitives; the installer,

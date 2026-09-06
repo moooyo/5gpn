@@ -356,6 +356,11 @@ CONFIGURE_RUNTIME_GATE_ACK="/run/5gpn/configure-runtime-gate.ack"
 CONFIGURE_RUNTIME_GATE_RELEASE="/run/5gpn/configure-runtime-gate.release"
 CONFIGURE_RUNTIME_GATE_UNIT="5gpn-mihomo.service"
 CONFIGURE_RUNTIME_GATE_QUIESCE_TIMEOUT=120
+CONFIGURE_PERSISTENT_TRANSACTION=0
+CONFIGURE_PENDING_REPAIR=0
+CONFIGURE_PUBLICATION_COMPLETE=0
+CONFIGURE_PENDING_DIGEST=""
+declare -A CONFIGURE_PENDING=()
 INSTALL_LOCK_WAIT_TIMEOUT=900
 CERT_LOCK_WAIT_TIMEOUT=30
 LOCK_WAIT_REPORT_INTERVAL=5
@@ -5169,6 +5174,7 @@ yaml_single_quoted_value() {
 render_mihomo_config() {
     local mode="${1:-seed}" config="${MIHOMO_DIR}/config.yaml" secret="" template=""
     local inspection="" inspected_revision=""
+    MIHOMO_CONFIG_COMMIT_STATE=not-committed
     MIHOMO_SEED_PORTS_REQUIRED=0
     fixed_owned_dir_is_safe "$CONF_DIR" "$CONF_OWNERSHIP_MARKER" "$CONF_OWNERSHIP_VALUE" \
         || { err "Unsafe configuration root: $CONF_DIR"; return 1; }
@@ -5239,7 +5245,8 @@ render_mihomo_config() {
         err "mihomo candidate validation failed; live config was not changed."
         return 1
     fi
-    sync -f "$candidate" 2>/dev/null || true
+    sync -f "$candidate" 2>/dev/null \
+        || { rm -f -- "$candidate"; err "Could not durably write the mihomo config candidate; live config was not changed."; return 1; }
     if [[ -f "$config" ]]; then
         [[ "$(sha256sum "$config" | awk '{print $1}')" == "$inspected_revision" ]] \
             || { rm -f -- "$candidate"; err "Operator mihomo config changed after inspection; live config was not changed."; return 1; }
@@ -5250,13 +5257,23 @@ render_mihomo_config() {
         chown "root:$FIVEGPN_SERVICE_GROUP" "$backup" \
             && chmod 0640 "$backup" \
             || { rm -f -- "$candidate" "$backup"; err "Could not secure the mihomo config backup; live config was not changed."; return 1; }
-        sync -f "$backup" 2>/dev/null || true
+        # The backup bytes and its new directory entry must be durable before
+        # replacing the operator file. Retain a complete backup even if its
+        # durability cannot be confirmed; it may still be useful for recovery.
+        if ! sync -f "$backup" 2>/dev/null || ! sync -f "$MIHOMO_DIR" 2>/dev/null; then
+            rm -f -- "$candidate"
+            err "Could not confirm mihomo config backup durability; live config was not changed. Backup retained at $backup"
+            return 1
+        fi
         info "Backed up operator mihomo config to $backup"
     fi
     mv -f -- "$candidate" "$config" \
         || { rm -f -- "$candidate"; err "Could not atomically publish the mihomo config candidate."; return 1; }
-    sync -f "$MIHOMO_DIR" 2>/dev/null || true
+    MIHOMO_CONFIG_COMMIT_STATE=committed-undurable
     MIHOMO_SEED_PORTS_REQUIRED=1
+    sync -f "$MIHOMO_DIR" 2>/dev/null \
+        || { err "mihomo config became visible, but its durability was not confirmed (committed-undurable): $config"; return 1; }
+    MIHOMO_CONFIG_COMMIT_STATE=committed
 
     ok "mihomo config ${mode/--/} candidate validated and atomically installed at $config."
 }
@@ -9388,6 +9405,10 @@ configure_require_current_deployment() {
     [[ "$VALIDATED_DNS_SOURCE_REVISION" =~ ^[0-9a-f]{64}$ ]] \
         || { err "Configure requires an existing Core-validated DNS document."; return 1; }
     pre_recovery_dns_revision="$VALIDATED_DNS_SOURCE_REVISION"
+    if [[ "$CONFIGURE_PENDING_REPAIR" == 1 ]]; then
+        configure_pending_validate_recovery_inputs || return 1
+        expected_gateway="$CONFIGURE_PENDING_CURRENT_GATEWAY"
+    fi
     jq -e --arg gateway "$expected_gateway" '.gateway == $gateway' \
         "${FIVEGPN_STATE_DIR}/dns.json" >/dev/null \
         || { err "dns.env and dns.json disagree on the current gateway; repair that drift explicitly before configure."; return 1; }
@@ -9398,7 +9419,21 @@ configure_require_current_deployment() {
     # previously active runtime, every pinned input is compared again and a
     # failed comparison stops that recovered process before returning.
     CONFIGURE_RUNTIME_RECOVERED_FROM_STALE_FENCE=0
-    recover_stale_configure_runtime_fence || return 1
+    if [[ "$CONFIGURE_PENDING_REPAIR" == 1 ]]; then
+        configure_pending_prepare_recovery_runtime || return 1
+    else
+        if [[ "${CONFIGURE_PENDING_STAGING_REPAIR:-0}" == 1 ]]; then
+            configure_pending_remove_staging || return 1
+            if configure_runtime_gate_state_is_absent; then
+                configure_read_mihomo_runtime_state || return 1
+                if [[ "$CONFIGURE_MIHOMO_ACTIVE_STATE" == failed ]]; then
+                    configure_force_runtime_inactive_for_gate || return 1
+                fi
+            fi
+        fi
+        recover_stale_configure_runtime_fence || return 1
+    fi
+    configure_pending_remove_staging || return 1
     configure_capture_runtime_state \
         || { configure_stop_runtime_recovered_from_stale_fence || true; return 1; }
     configure_validate_operator_config 0 \
@@ -9705,6 +9740,264 @@ configure_read_mihomo_runtime_state() {
         || { err "Mihomo runtime state is incomplete."; return 1; }
 }
 
+# The persistent intent names only the already confirmed installation change.
+# It is not a runtime document, a backup, or a boot-persistent systemd job.
+configure_pending_path() { printf '%s/.configure-publication\n' "$CONF_DIR"; }
+
+configure_pending_state_is_absent() {
+    local path
+    for path in "$(configure_pending_path)" "$CONF_DIR"/.configure-publication.*; do
+        [[ ! -e "$path" && ! -L "$path" ]] || return 1
+    done
+}
+
+configure_pending_root_is_safe() {
+    fixed_owned_dir_is_safe "$CONF_DIR" "$CONF_OWNERSHIP_MARKER" "$CONF_OWNERSHIP_VALUE" \
+        && [[ "$(stat -Lc '%u:%g:%a' -- "$CONF_DIR" 2>/dev/null)" == 0:0:755 ]]
+}
+
+configure_pending_file_is_safe() {
+    local path="$1" size
+    [[ -f "$path" && ! -L "$path" \
+       && "$(stat -Lc '%u:%g:%a:%h' -- "$path" 2>/dev/null)" == 0:0:600:1 ]] || return 1
+    size="$(stat -Lc %s -- "$path" 2>/dev/null)" || return 1
+    [[ "$size" =~ ^[0-9]+$ && "$size" -le 4096 ]]
+}
+
+configure_pending_load() {
+    local path before after index key value
+    local -a lines=() keys=(version source_env_sha256 source_dns_sha256 operator_yaml_sha256
+        source_gateway cert_changed profile_changed dns_gate_required restart_required
+        DNS_BASE_DOMAIN DNS_PUBLIC_IP DNS_GATEWAY_IP DNS_MIHOMO_LISTEN_IPS CERT_MODE CERT_EMAIL)
+    path="$(configure_pending_path)"
+    configure_pending_root_is_safe && configure_pending_file_is_safe "$path" || return 1
+    before="$(sha256sum -- "$path" | awk '{print $1}')" || return 1
+    mapfile -t lines < "$path" || return 1
+    [[ "${#lines[@]}" == "${#keys[@]}" ]] || return 1
+    CONFIGURE_PENDING=()
+    for index in "${!keys[@]}"; do
+        key="${keys[$index]}"
+        [[ "${lines[$index]}" == "$key="* ]] || return 1
+        value="${lines[$index]#*=}"
+        [[ ( -n "$value" || "$key" == CERT_EMAIL ) && "$value" != *[$'\r\n']* ]] || return 1
+        CONFIGURE_PENDING[$key]="$value"
+    done
+    [[ "${CONFIGURE_PENDING[version]}" == 1 ]] || return 1
+    for key in source_env_sha256 source_dns_sha256 operator_yaml_sha256; do
+        [[ "${CONFIGURE_PENDING[$key]}" =~ ^[0-9a-f]{64}$ ]] || return 1
+    done
+    for key in cert_changed profile_changed dns_gate_required restart_required; do
+        [[ "${CONFIGURE_PENDING[$key]}" == 0 || "${CONFIGURE_PENDING[$key]}" == 1 ]] || return 1
+    done
+    [[ "${CONFIGURE_PENDING[restart_required]}" == 1 ]] || return 1
+    if [[ "${CONFIGURE_PENDING[cert_changed]}" == 1 \
+       || "${CONFIGURE_PENDING[source_gateway]}" != "${CONFIGURE_PENDING[DNS_GATEWAY_IP]}" ]]; then
+        [[ "${CONFIGURE_PENDING[profile_changed]}" == 1 ]] || return 1
+    fi
+    is_valid_ipv4 "${CONFIGURE_PENDING[source_gateway]}" || return 1
+    (
+        BASE_DOMAIN="${CONFIGURE_PENDING[DNS_BASE_DOMAIN]}"
+        PUBLIC_IP="${CONFIGURE_PENDING[DNS_PUBLIC_IP]}"
+        GATEWAY_IP="${CONFIGURE_PENDING[DNS_GATEWAY_IP]}"
+        MIHOMO_LISTEN_IPS="${CONFIGURE_PENDING[DNS_MIHOMO_LISTEN_IPS]}"
+        CERT_MODE="${CONFIGURE_PENDING[CERT_MODE]}"
+        CERT_EMAIL="${CONFIGURE_PENDING[CERT_EMAIL]}"
+        validate_install_config
+    ) || return 1
+    configure_pending_file_is_safe "$path" || return 1
+    after="$(sha256sum -- "$path" | awk '{print $1}')" || return 1
+    [[ "$before" == "$after" ]] || return 1
+    CONFIGURE_PENDING_DIGEST="$after"
+}
+
+configure_pending_assert_current() {
+    local path
+    path="$(configure_pending_path)"
+    configure_pending_root_is_safe && configure_pending_file_is_safe "$path" \
+        && [[ -n "$CONFIGURE_PENDING_DIGEST" \
+           && "$(sha256sum -- "$path" | awk '{print $1}')" == "$CONFIGURE_PENDING_DIGEST" ]]
+}
+
+configure_pending_remove_staging() {
+    local path changed=0
+    configure_pending_root_is_safe || return 1
+    for path in "$CONF_DIR"/.configure-publication.*; do
+        [[ -e "$path" || -L "$path" ]] || continue
+        configure_pending_file_is_safe "$path" \
+            || { err "Unsafe configure publication residue: $path"; return 1; }
+        # No live publication may begin until the complete intent has its final
+        # name and is durable. A staging file never authorizes replay.
+        rm -f -- "$path" || return 1
+        changed=1
+    done
+    [[ "$changed" == 0 ]] || sync -f "$CONF_DIR" 2>/dev/null
+}
+
+configure_pending_publish() {
+    local path candidate source_dns operator_yaml
+    [[ "$CONFIGURE_PERSISTENT_TRANSACTION" == 1 ]] || return 0
+    path="$(configure_pending_path)"
+    if [[ -e "$path" || -L "$path" ]]; then
+        configure_pending_assert_current \
+            || { err "The pending configure intent changed before publication."; return 1; }
+        # A previous invocation may have failed after rename but before the
+        # directory fence. Readable bytes alone are not durable authorization.
+        sync -f "$path" 2>/dev/null && sync -f "$CONF_DIR" 2>/dev/null \
+            || { err "Could not confirm the retained configure intent is durable; no runtime inputs were published."; return 1; }
+        configure_pending_assert_current || return 1
+        return 0
+    fi
+    configure_pending_root_is_safe && configure_pending_state_is_absent || return 1
+    [[ "${INSTALL_CERT_LOCK_HELD:-0}" == 1 && "${CONFIGURE_NODE_LOCK_HELD:-0}" == 1 ]] || return 1
+    configure_assert_runtime_gate_quiescent || return 1
+    configure_assert_operator_config_revision || return 1
+    assert_loaded_persisted_dns_env_revision 1 || return 1
+    source_dns="$(sha256sum -- "$FIVEGPN_STATE_DIR/dns.json" | awk '{print $1}')" || return 1
+    operator_yaml="$(sha256sum -- "$MIHOMO_DIR/config.yaml" | awk '{print $1}')" || return 1
+    [[ "$LOADED_DNS_ENV_SOURCE_REVISION" =~ ^[0-9a-f]{64}$ \
+       && "$source_dns" =~ ^[0-9a-f]{64}$ && "$operator_yaml" =~ ^[0-9a-f]{64}$ ]] || return 1
+    candidate="$(mktemp "$CONF_DIR/.configure-publication.XXXXXX")" || return 1
+    if ! {
+        printf 'version=1\nsource_env_sha256=%s\nsource_dns_sha256=%s\noperator_yaml_sha256=%s\n' \
+            "$LOADED_DNS_ENV_SOURCE_REVISION" "$source_dns" "$operator_yaml"
+        printf 'source_gateway=%s\ncert_changed=%s\nprofile_changed=%s\ndns_gate_required=%s\nrestart_required=%s\n' \
+            "$CONFIGURE_EXPECTED_OLD_GATEWAY" "$CONFIGURE_CERT_CHANGED" "$CONFIGURE_PROFILE_CHANGED" \
+            "$CONFIGURE_DNS_GATE_REQUIRED" "$CONFIGURE_RESTART_REQUIRED"
+        printf 'DNS_BASE_DOMAIN=%s\nDNS_PUBLIC_IP=%s\nDNS_GATEWAY_IP=%s\nDNS_MIHOMO_LISTEN_IPS=%s\nCERT_MODE=%s\nCERT_EMAIL=%s\n' \
+            "$BASE_DOMAIN" "$PUBLIC_IP" "$GATEWAY_IP" "$MIHOMO_LISTEN_IPS" "$CERT_MODE" "$CERT_EMAIL"
+    } > "$candidate"; then
+        rm -f -- "$candidate"
+        return 1
+    fi
+    chown 0:0 "$candidate" && chmod 0600 "$candidate" && sync -f "$candidate" 2>/dev/null \
+        || { rm -f -- "$candidate"; err "Could not persist the confirmed configure intent."; return 1; }
+    mv -T -- "$candidate" "$path" || { rm -f -- "$candidate"; return 1; }
+    sync -f "$CONF_DIR" 2>/dev/null \
+        || { err "The configure intent is visible but its directory sync failed; no runtime inputs were published."; return 1; }
+    configure_pending_load
+}
+
+configure_pending_clear() {
+    local path
+    path="$(configure_pending_path)"
+    configure_pending_assert_current || return 1
+    configure_pending_remove_staging || return 1
+    rm -f -- "$path" || return 1
+    sync -f "$CONF_DIR" 2>/dev/null \
+        || { err "Configure inputs are complete, but clearing the persistent intent was not confirmed durable; runtime activation is blocked."; return 1; }
+    CONFIGURE_PENDING_DIGEST=""
+}
+
+configure_pending_target_environment_matches() {
+    local key value
+    for key in DNS_BASE_DOMAIN DNS_PUBLIC_IP DNS_GATEWAY_IP DNS_MIHOMO_LISTEN_IPS CERT_MODE CERT_EMAIL; do
+        value="$(dns_env_value_from_file "$CONF_DIR/dns.env" "$key")" || return 1
+        [[ "$value" == "${CONFIGURE_PENDING[$key]}" ]] || return 1
+    done
+}
+
+configure_pending_validate_recovery_inputs() {
+    local gateway environment_revision
+    configure_pending_assert_current || return 1
+    [[ "$(sha256sum -- "$MIHOMO_DIR/config.yaml" | awk '{print $1}')" == "${CONFIGURE_PENDING[operator_yaml_sha256]}" ]] \
+        || { err "Operator YAML changed since the confirmed configure transaction; refusing automatic replay."; return 1; }
+    environment_revision="$(sha256sum -- "$CONF_DIR/dns.env" | awk '{print $1}')" || return 1
+    [[ "$environment_revision" == "${CONFIGURE_PENDING[source_env_sha256]}" ]] \
+        || configure_pending_target_environment_matches \
+        || { err "dns.env matches neither the original nor the confirmed configure target."; return 1; }
+    gateway="$(jq -er '.gateway | select(type == "string")' "$FIVEGPN_STATE_DIR/dns.json")" || return 1
+    [[ "$gateway" == "${CONFIGURE_PENDING[source_gateway]}" \
+       || "$gateway" == "${CONFIGURE_PENDING[DNS_GATEWAY_IP]}" ]] \
+        || { err "The current DNS gateway is outside the confirmed configure transaction."; return 1; }
+    CONFIGURE_PENDING_CURRENT_GATEWAY="$gateway"
+}
+
+configure_pending_prepare_recovery_runtime() {
+    configure_force_runtime_inactive_for_gate || return 1
+    configure_repair_runtime_gate_link_residue || return 1
+    if [[ -e "$CONFIGURE_RUNTIME_GATE_RECORD" || -L "$CONFIGURE_RUNTIME_GATE_RECORD" ]]; then
+        if configure_runtime_gate_record_is_safe closing; then
+            configure_delete_closed_runtime_gate_state 1 || return 1
+        elif [[ -e "$CONFIGURE_RUNTIME_GATE_JOB" || -L "$CONFIGURE_RUNTIME_GATE_JOB" ]]; then
+            configure_remove_runtime_gate_state 1 || return 1
+        else
+            configure_remove_unbound_runtime_gate_state 1 || return 1
+        fi
+    fi
+    configure_runtime_gate_state_is_absent || return 1
+    CONFIGURE_RUNTIME_WAS_ACTIVE=0
+}
+
+configure_pending_adopt_target() {
+    BASE_DOMAIN="${CONFIGURE_PENDING[DNS_BASE_DOMAIN]}"
+    PUBLIC_IP="${CONFIGURE_PENDING[DNS_PUBLIC_IP]}"
+    GATEWAY_IP="${CONFIGURE_PENDING[DNS_GATEWAY_IP]}"
+    MIHOMO_LISTEN_IPS="${CONFIGURE_PENDING[DNS_MIHOMO_LISTEN_IPS]}"
+    CERT_MODE="${CONFIGURE_PENDING[CERT_MODE]}"
+    CERT_EMAIL="${CONFIGURE_PENDING[CERT_EMAIL]}"
+    validate_install_config && derive_domains "$BASE_DOMAIN" || return 1
+    CONFIGURE_CERT_CHANGED="${CONFIGURE_PENDING[cert_changed]}"
+    CONFIGURE_PROFILE_CHANGED="${CONFIGURE_PENDING[profile_changed]}"
+    CONFIGURE_DNS_GATE_REQUIRED="${CONFIGURE_PENDING[dns_gate_required]}"
+    CONFIGURE_RESTART_REQUIRED="${CONFIGURE_PENDING[restart_required]}"
+    CONFIGURE_GATEWAY_CHANGED=0
+    [[ "$CONFIGURE_PENDING_CURRENT_GATEWAY" == "$GATEWAY_IP" ]] || CONFIGURE_GATEWAY_CHANGED=1
+    # Preserve the original effects even when dns.env already has the target.
+    # A pending profile/certificate publication must never become a no-op.
+    CONFIGURE_DNS_ENV_CHANGED=1
+    CONFIGURE_ANY_CHANGE=1
+    warn "Completing the previously confirmed configure target; mihomo will remain stopped."
+    info "Target domain: $BASE_DOMAIN; public IPv4: $PUBLIC_IP; gateway IPv4: $GATEWAY_IP; certificate mode: $CERT_MODE."
+}
+
+configure_pending_validate_target() {
+    local current manifest
+    configure_pending_assert_current && configure_pending_target_environment_matches || return 1
+    [[ "$(sha256sum -- "$MIHOMO_DIR/config.yaml" | awk '{print $1}')" == "${CONFIGURE_PENDING[operator_yaml_sha256]}" ]] || return 1
+    configure_validate_runtime_before_start || return 1
+    if [[ "${CONFIGURE_PENDING[profile_changed]}" == 1 ]]; then
+        current="$(readlink -f -- "$UI_DIR/current")" || return 1
+        manifest="$current/$UI_GENERATION_PROFILE_INPUTS"
+        grep -Fxq "domain=$DOT_DOMAIN" "$manifest" \
+            && grep -Fxq "gateway_ipv4=$GATEWAY_IP" "$manifest" || return 1
+    fi
+    if [[ "${CONFIGURE_PENDING[cert_changed]}" == 1 ]]; then
+        if [[ "$CERT_MODE" == debug ]]; then
+            validate_cert_pair "$DOT_CERT_DIR/current/fullchain.pem" "$DOT_CERT_DIR/current/privkey.pem" \
+                "$BASE_DOMAIN" 0 debug debug || return 1
+            validate_cert_pair "$CONSOLE_CERT_DIR/current/fullchain.pem" "$CONSOLE_CERT_DIR/current/privkey.pem" \
+                "$BASE_DOMAIN" 0 debug debug || return 1
+        else
+            validate_cert_pair "$DOT_CERT_DIR/current/fullchain.pem" "$DOT_CERT_DIR/current/privkey.pem" \
+                "$BASE_DOMAIN" 0 production "$CERT_MODE" || return 1
+            validate_cert_pair "$CONSOLE_CERT_DIR/current/fullchain.pem" "$CONSOLE_CERT_DIR/current/privkey.pem" \
+                "$BASE_DOMAIN" 0 production "$CERT_MODE" || return 1
+        fi
+    fi
+}
+
+configure_pending_finish_before_activation() {
+    local path
+    [[ "$CONFIGURE_PERSISTENT_TRANSACTION" == 1 ]] || return 0
+    path="$(configure_pending_path)"
+    [[ -e "$path" || -L "$path" ]] || return 0
+    if [[ "$CONFIGURE_PUBLICATION_COMPLETE" == 1 ]]; then
+        configure_pending_validate_target \
+            || { err "The confirmed configure target is not complete; retaining the persistent intent."; return 1; }
+    else
+        # Only this still-running invocation can prove that its attempted
+        # publication never committed. Recovery never guesses this from disk.
+        [[ "$CONFIGURE_PENDING_REPAIR" == 0 ]] \
+            && ! configure_visible_coordinate_was_committed \
+            && configure_pending_assert_current \
+            && [[ "$(sha256sum -- "$CONF_DIR/dns.env" | awk '{print $1}')" == "${CONFIGURE_PENDING[source_env_sha256]}" \
+               && "$(sha256sum -- "$FIVEGPN_STATE_DIR/dns.json" | awk '{print $1}')" == "${CONFIGURE_PENDING[source_dns_sha256]}" \
+               && "$(sha256sum -- "$MIHOMO_DIR/config.yaml" | awk '{print $1}')" == "${CONFIGURE_PENDING[operator_yaml_sha256]}" ]] \
+            || { err "Incomplete configure publication requires '5gpn configure' forward repair."; return 1; }
+    fi
+    configure_pending_clear
+}
+
 configure_runtime_fence_private_dir() {
     local fence_dir lock_dir parent_target parent_device parent_root
     local fence_target fence_device fence_fsroot relative expected_root
@@ -9757,6 +10050,8 @@ configure_runtime_gate_state_is_absent() {
 }
 
 refuse_retained_configure_runtime_gate_state() {
+    configure_pending_state_is_absent \
+        || { err "An unfinished persistent configure transaction blocks this command; run '5gpn configure' to complete it."; return 1; }
     configure_runtime_gate_state_is_absent && return 0
     err "A retained or unsafe configure runtime gate blocks this mutating command."
     err "Run the installed '5gpn configure' command to validate and recover the gate before retrying."
@@ -10532,6 +10827,7 @@ configure_quiesce_runtime_for_gateway() {
 }
 
 configure_disarm_runtime_restore_for_coordinate_commit() {
+    configure_pending_publish || return 1
     [[ "${CONFIGURE_RUNTIME_QUIESCED_BY_US:-0}" == 1 ]] || return 0
     configure_update_runtime_fence_restore_entitlement 0 || return 1
     CONFIGURE_RUNTIME_RESTORE_DISARMED=1
@@ -10590,6 +10886,10 @@ configure_validate_runtime_before_start() {
 configure_start_quiesced_runtime() {
     local should_start="${CONFIGURE_RUNTIME_QUIESCED_BY_US:-0}"
     local fence_rc=0 start_rc=0 wait_rc=0 cleanup_inactive=0
+    if ! configure_pending_finish_before_activation; then
+        configure_force_runtime_inactive_for_gate || true
+        return 1
+    fi
     if [[ "$should_start" == 1 ]]; then
         if ! configure_validate_runtime_before_start; then
             configure_update_runtime_fence_restore_entitlement 0 || true
@@ -10742,6 +11042,7 @@ configure_apply_gateway_publication() {
     load_ui_generation_helper \
         && _ui_generation_current_only_is_safe "$UI_DIR" \
         || { err "The published UI/profile generation failed final validation."; return 1; }
+    CONFIGURE_PUBLICATION_COMPLETE=1
     configure_start_quiesced_runtime
 }
 
@@ -10798,6 +11099,7 @@ configure_apply_environment_transaction() (
             fi
             exit 1
         fi
+        CONFIGURE_PUBLICATION_COMPLETE=1
         configure_start_quiesced_runtime || exit $?
     else
         write_dns_env || exit $?
@@ -10879,9 +11181,6 @@ configure_apply_certificate_transaction() (
     if [[ "$cert_changed" == 1 ]]; then
         preflight_global_certbot_timer_state || exit $?
     fi
-    if [[ "$cert_changed" == 1 && "$CERT_MODE" == cloudflare ]]; then
-        configure_commit_pending_cf_token || exit $?
-    fi
     if [[ "$cert_changed" == 1 ]]; then
         configure_quiesce_runtime_for_gateway || exit $?
         # From this point a hard process death must not make a later configure
@@ -10889,6 +11188,9 @@ configure_apply_certificate_transaction() (
         # boundary. A normal pre-commit failure can re-arm the same still-live
         # PID1 job for the EXIT restoration.
         configure_disarm_runtime_restore_for_coordinate_commit || exit $?
+        if [[ "$CERT_MODE" == cloudflare ]]; then
+            configure_commit_pending_cf_token || exit $?
+        fi
         if [[ "$CERT_MODE" == http-01 ]]; then
             FIVEGPN_HTTP_CERTBOT_RUNTIME_FENCED=1 install_cert "$BASE_DOMAIN" \
                 || cert_install_rc=$?
@@ -10904,6 +11206,10 @@ configure_apply_certificate_transaction() (
             exit "$cert_install_rc"
         fi
         CONFIGURE_CERT_PUBLICATION_COMPLETED=1
+    fi
+    if [[ "$cert_changed" == 0 && "$CONFIGURE_PENDING_REPAIR" == 1 ]]; then
+        configure_quiesce_runtime_for_gateway || exit $?
+        configure_disarm_runtime_restore_for_coordinate_commit || exit $?
     fi
     prepare_ios_profile || exit $?
     configure_revalidate_selected_operator_config || exit $?
@@ -10929,6 +11235,7 @@ configure_apply_certificate_transaction() (
         load_ui_generation_helper \
             && _ui_generation_current_only_is_safe "$UI_DIR" \
             || { err "The published UI/profile generation failed final validation."; exit 1; }
+        CONFIGURE_PUBLICATION_COMPLETE=1
         if [[ "${CONFIGURE_RUNTIME_FENCE_ATTEMPTED:-0}" == 1 \
            || "${CONFIGURE_RUNTIME_FENCED_BY_US:-0}" == 1 ]]; then
             configure_start_quiesced_runtime || exit $?
@@ -11014,6 +11321,10 @@ configure_restart_runtime_if_active() {
 configure_installation() {
     local old_base old_public old_gateway old_listen old_mode old_email
     local PENDING_CF_TOKEN=""
+    local CONFIGURE_PERSISTENT_TRANSACTION=0 CONFIGURE_PENDING_REPAIR=0
+    local CONFIGURE_PENDING_STAGING_REPAIR=0 CONFIGURE_PUBLICATION_COMPLETE=0
+    local CONFIGURE_PENDING_DIGEST="" CONFIGURE_PENDING_CURRENT_GATEWAY=""
+    local -A CONFIGURE_PENDING=()
     check_root || return 1
     [[ "$SCRIPT_DIR" == "$BASE_DIR" ]] \
         || { err "Configure is available only through the installed 5gpn management backend."; return 1; }
@@ -11030,11 +11341,24 @@ configure_installation() {
     CONFIGURE_RUNTIME_GATE_STAGED_UNIT_STATE=""
     CONFIGURE_RUNTIME_GATE_HELPER_STATE=""
     CONFIGURE_RUNTIME_UI_VALIDATOR_STATE=""
+    CONFIGURE_PERSISTENT_TRANSACTION=0
+    CONFIGURE_PENDING_REPAIR=0
+    CONFIGURE_PENDING_STAGING_REPAIR=0
+    CONFIGURE_PUBLICATION_COMPLETE=0
+    CONFIGURE_PENDING_DIGEST=""
+    CONFIGURE_PENDING=()
     UI_GENERATION_CANDIDATE=""
     UI_GENERATION_CANDIDATE_CREATED_FROM_CURRENT=0
     load_persisted_install_config \
         || { err "Configure requires a complete current dns.env; it cannot perform a fresh install."; return 1; }
     validate_install_config || return 1
+    if [[ -e "$(configure_pending_path)" || -L "$(configure_pending_path)" ]]; then
+        configure_pending_load \
+            || { err "The persistent configure intent is unsafe or invalid; it was left unchanged."; return 1; }
+        CONFIGURE_PENDING_REPAIR=1
+    elif ! configure_pending_state_is_absent; then
+        CONFIGURE_PENDING_STAGING_REPAIR=1
+    fi
     old_base="$BASE_DOMAIN"
     old_public="$PUBLIC_IP"
     old_gateway="$GATEWAY_IP"
@@ -11043,11 +11367,17 @@ configure_installation() {
     old_email="$CERT_EMAIL"
     configure_require_current_deployment "$old_gateway" || return 1
 
-    configure_install_tui 1 || return 1
-    validate_install_config || return 1
-    configure_plan_changes \
-        "$old_base" "$old_public" "$old_gateway" "$old_listen" "$old_mode" "$old_email" \
-        "$BASE_DOMAIN" "$PUBLIC_IP" "$GATEWAY_IP" "$MIHOMO_LISTEN_IPS" "$CERT_MODE" "$CERT_EMAIL"
+    if [[ "$CONFIGURE_PENDING_REPAIR" == 1 ]]; then
+        old_gateway="$CONFIGURE_PENDING_CURRENT_GATEWAY"
+        configure_pending_adopt_target || return 1
+    else
+        configure_install_tui 1 || return 1
+        validate_install_config || return 1
+        configure_plan_changes \
+            "$old_base" "$old_public" "$old_gateway" "$old_listen" "$old_mode" "$old_email" \
+            "$BASE_DOMAIN" "$PUBLIC_IP" "$GATEWAY_IP" "$MIHOMO_LISTEN_IPS" "$CERT_MODE" "$CERT_EMAIL"
+    fi
+    CONFIGURE_EXPECTED_OLD_GATEWAY="$old_gateway"
     configure_revalidate_selected_operator_config || return 1
     assert_loaded_persisted_dns_env_revision 1 || return 1
 
@@ -11066,6 +11396,7 @@ configure_installation() {
         verify_console_dns || return 1
     fi
     configure_collect_pending_cf_token || return 1
+    CONFIGURE_PERSISTENT_TRANSACTION=1
     acquire_configure_node_lock || return 1
     configure_revalidate_selected_operator_config || return 1
     configure_assert_runtime_state_before_publication || return 1
@@ -11086,6 +11417,8 @@ configure_installation() {
         configure_stop_runtime_after_visible_failure || true
         return 1
     fi
+    configure_pending_state_is_absent \
+        || { err "The confirmed configure transaction is still pending; it was not reported as complete."; return 1; }
     ok "Installed configuration update complete."
 }
 

@@ -14,6 +14,8 @@ INSTALL_SH_LIB_ONLY=1
 export INSTALL_SH_LIB_ONLY
 # shellcheck source=../install.sh
 source "$INSTALL"
+# Persistent publication checks must inspect this fixture, never host state.
+CONF_DIR="$TMP/config"
 
 configure_fn="$(sed -n '/^configure_installation()/,/^}/p' "$INSTALL")"
 configure_preflight_fn="$(sed -n '/^configure_require_current_deployment()/,/^}/p' "$INSTALL")"
@@ -685,7 +687,7 @@ release_install_cert_lock() { INSTALL_CERT_LOCK_HELD=0; printf 'release\n' >> "$
 configure_apply_certificate_transaction 1 1 192.0.2.20 \
     || fail "certificate transaction did not preserve owned timer semantics"
 [[ "$(paste -sd '|' "$cert_operations")" == \
-   'acquire|locked-revalidate|timer-preflight|token-write|quiesce|disarm|cert:next.test:next.test:192.0.2.31:192.0.2.41|prepare:next.test:192.0.2.31:192.0.2.41|config-revision|env-revision|validate-latest|write-env|publish|config-revision|env-revision|validate-latest|ui-final|pid1-release|restore-owned|release' ]] \
+   'acquire|locked-revalidate|timer-preflight|quiesce|disarm|token-write|cert:next.test:next.test:192.0.2.31:192.0.2.41|prepare:next.test:192.0.2.31:192.0.2.41|config-revision|env-revision|validate-latest|write-env|publish|config-revision|env-revision|validate-latest|ui-final|pid1-release|restore-owned|release' ]] \
     || fail "locked token/certificate/profile transaction order or candidate binding drifted"
 pass "pending Cloudflare token and profile publication obey the locked final boundary"
 

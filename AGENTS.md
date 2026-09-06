@@ -312,7 +312,7 @@ All operator-facing shell scripts use the established gum-or-echo pattern.
 - These conventions govern Console source in the separate `moooyo/zashboard`
   repository. This repository must not grow a Web source tree or vendor a built
   Console tree.
-- Keep the current React/DaisyUI design language, five-theme catalog, `light`
+- Keep the current Vue 3/DaisyUI design language, five-theme catalog, `light`
   default, and MiSans stack.
 - Scale comes from tokens, never literals. In `moooyo/zashboard`,
   `src/styles/theme.css` owns seven type

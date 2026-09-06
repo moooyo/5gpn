@@ -69,6 +69,23 @@ failure and interaction behavior belongs to the immutable zashboard runbook.
 
 ## 2. Fail-before-publication and partial publication
 
+- [ ] On a disposable host, interrupt a confirmed configure transaction after
+  persistent intent creation, after the DNS gateway rename, and after dns.env
+  publication but before the profile switch. Reboot between interruption and
+  recovery so no `/run/5gpn` job record survives. Ordinary starts must refuse the
+  retained intent. `5gpn configure` must finish the originally confirmed target,
+  including profiles when the environment already matches, and leave the unit
+  stopped. An explicit start succeeds only after the intent is durably cleared.
+  Repeat with changed operator YAML, a third gateway, and a third environment;
+  recovery must refuse those unreviewed inputs without deleting the intent.
+- [ ] Interrupt only the private intent staging write while the original
+  pre-publication PID1 job still exists. Safe staging cleanup must preserve that
+  job's existing restoration entitlement. Never treat a staging file as a
+  complete target to replay.
+- [ ] Inject candidate, backup, and post-rename directory synchronization
+  failures during explicit mihomo reset. Pre-rename failures preserve the old
+  live file; post-rename failures preserve the visible new file and complete
+  backup, report uncertain durability, and request no restart or rollback.
 - [ ] Inject independent failures during platform, path, unit, identity,
   certificate, release-pin parsing, artifact, operator-YAML, and state-document
   preflight. Every

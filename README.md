@@ -516,7 +516,7 @@ Engine 28 target reached via `test-env`, never on the working gateway.
 | 路径 | 内容 |
 | --- | --- |
 | *(external: `moooyo/mihomo`)* | The single runtime: DNS, forwarding, HTTP/TLS interception, Telegram, and controller API |
-| *(external: `moooyo/zashboard`)* | The React Console served by mihomo |
+| *(external: `moooyo/zashboard`)* | The Vue 3 Console served by mihomo |
 | `Dockerfile`, `compose.yaml`, `docker/` | 单容器镜像、Compose/security profile、bootstrap 与可信短命 certificate helpers |
 | `release/` | Centralized third-party artifact coordinates and their strict parser/URL builder |
 | `etc/` | Current dns.env example, mihomo seed, and systemd units |
