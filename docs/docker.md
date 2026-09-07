@@ -370,6 +370,15 @@ driver also requires:
 
 The driver derives `console.<base>` from the candidate's `dns.env` and reads
 the Controller secret only through the candidate Core's owner-scoped inspector.
+At both initial entry and container recreation, it first allows up to 300 seconds
+for synchronous bootstrap to exec exactly `/opt/5gpn/bin/5gpn-mihomo` as PID 1.
+It binds the container ID and host PID throughout that phase and fails if the
+container exits, restarts, or changes identity. Only then do the existing
+90-second TLS-listener and controller-descriptor waits and 90-attempt
+authenticated-capabilities check begin. The bootstrap allowance covers local
+certificate and Console validation on a prepared candidate; it is an acceptance
+budget, not a product startup deadline or an allowance for the full ACME retry
+ladder. It cannot be extended through caller configuration.
 Before sending that secret, it verifies that the loopback-published HTTPS port
 serves the candidate's current Console leaf and pins every API request to that
 leaf's public key. Before installing its temporary extension, it also requires

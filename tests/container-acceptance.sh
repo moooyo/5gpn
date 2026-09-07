@@ -387,6 +387,56 @@ assert_container_boundary() {
     printf '%s\n' "$labels"
 }
 
+wait_for_candidate_bootstrap() {
+    local deadline=$((SECONDS + 300)) expected_identity="" identity executable
+    local remaining command_budget expected_container_id="" executable_ready=0
+    while ((SECONDS < deadline)); do
+        remaining=$((deadline - SECONDS))
+        ((remaining > 0)) || break
+        command_budget="$remaining"
+        ((command_budget <= 5)) || command_budget=5
+        if ! identity="$(timeout --signal=KILL "$command_budget" docker inspect "$CONTAINER" \
+            | jq -er '
+              if length == 1 and
+                 (.[0].Id | type == "string" and test("^[0-9a-f]{64}$")) and
+                 .[0].State.Running == true and
+                 (.[0].State.Pid | type == "number" and . > 0 and . == floor) and
+                 .[0].RestartCount == 0
+              then [.[0].Id, (.[0].State.Pid | tostring)] | @tsv
+              else error("candidate is not continuously running") end
+            ')"; then
+            echo 'candidate stopped, restarted, or could not be inspected during synchronous bootstrap' >&2
+            return 1
+        fi
+        ((SECONDS < deadline)) || break
+        if [[ -z "$expected_identity" ]]; then
+            expected_identity="$identity"
+            expected_container_id="${identity%%$'\t'*}"
+        elif [[ "$identity" != "$expected_identity" ]]; then
+            echo 'candidate container or PID 1 changed during synchronous bootstrap' >&2
+            return 1
+        fi
+        if [[ "$executable_ready" == 1 ]]; then
+            return 0
+        fi
+        remaining=$((deadline - SECONDS))
+        ((remaining > 0)) || break
+        command_budget="$remaining"
+        ((command_budget <= 5)) || command_budget=5
+        if executable="$(timeout --signal=KILL "$command_budget" \
+                docker exec "$expected_container_id" /bin/readlink /proc/1/exe 2>/dev/null)" \
+           && [[ "$executable" == /opt/5gpn/bin/5gpn-mihomo ]]; then
+            # Recheck identity and restart state after observing the exec.
+            executable_ready=1
+            continue
+        fi
+        ((SECONDS < deadline)) || break
+        sleep 1
+    done
+    echo 'candidate synchronous bootstrap did not exec the exact monolith within 300 seconds' >&2
+    return 1
+}
+
 wait_for_controller_tls_listener() {
     local deadline=$((SECONDS + 90))
     while ((SECONDS < deadline)); do
@@ -408,6 +458,7 @@ wait_for_controller_tls_listener() {
     return 1
 }
 
+wait_for_candidate_bootstrap
 wait_for_controller_tls_listener
 before_image_labels="$(assert_container_boundary)"
 before_image="$(docker inspect --format '{{.Image}}' "$CONTAINER")"
@@ -832,6 +883,7 @@ CONTAINER="$new_container"
 export FIVEGPN_PROBE_CONTAINER="$CONTAINER"
 after_id="$(docker inspect --format '{{.Id}}' "$CONTAINER")"
 after_image="$(docker inspect --format '{{.Image}}' "$CONTAINER")"
+wait_for_candidate_bootstrap
 wait_for_authenticated_capabilities
 after_image_labels="$(assert_container_boundary)"
 wait_for_candidate_controller_descriptor

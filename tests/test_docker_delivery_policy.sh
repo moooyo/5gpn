@@ -493,6 +493,9 @@ mapfile -t pid1_assert_lines < <(
 )
 initial_tls_wait_line="$(grep -n '^wait_for_controller_tls_listener$' \
     "$ACCEPTANCE" | head -1 | cut -d: -f1)"
+mapfile -t bootstrap_wait_lines < <(
+    grep -n '^wait_for_candidate_bootstrap$' "$ACCEPTANCE" | cut -d: -f1
+)
 initial_boundary_line="$(grep -nF 'before_image_labels="$(assert_container_boundary)"' \
     "$ACCEPTANCE" | head -1 | cut -d: -f1)"
 public_probe_line="$(grep -nF 'public_evidence="$(docker exec' \
@@ -554,6 +557,24 @@ if ! grep -Eq 'FIVEGPN_CAPABILITIES_URL|FIVEGPN_CONTROLLER_SECRET_FILE|FIVEGPN_C
     pass "controller acceptance derives and verifies the candidate endpoint before authenticated loopback requests"
 else
     fail "controller acceptance can authenticate to a target not bound to the candidate"
+fi
+
+bootstrap_wait_body="$(sed -n '/^wait_for_candidate_bootstrap()/,/^}/p' "$ACCEPTANCE")"
+if [[ "${#bootstrap_wait_lines[@]}" == 2 \
+      && "${bootstrap_wait_lines[0]}" -lt "$initial_tls_wait_line" \
+      && "$recreate_switch_line" -lt "${bootstrap_wait_lines[1]}" \
+      && "${bootstrap_wait_lines[1]}" -lt "${authenticated_wait_lines[1]:-0}" ]] \
+   && grep -Fq 'deadline=$((SECONDS + 300))' <<<"$bootstrap_wait_body" \
+   && grep -Fq 'timeout --signal=KILL "$command_budget"' <<<"$bootstrap_wait_body" \
+   && [[ "$(grep -Fc 'docker exec' <<<"$bootstrap_wait_body")" == 1 ]] \
+   && grep -Fq 'docker exec "$expected_container_id" /bin/readlink /proc/1/exe' <<<"$bootstrap_wait_body" \
+   && grep -Fq '"$executable" == /opt/5gpn/bin/5gpn-mihomo' <<<"$bootstrap_wait_body" \
+   && grep -Fq '"$identity" != "$expected_identity"' <<<"$bootstrap_wait_body" \
+   && grep -Fq '.[0].State.Running == true' <<<"$bootstrap_wait_body" \
+   && grep -Fq '.[0].RestartCount == 0' <<<"$bootstrap_wait_body"; then
+    pass "initial and recreated candidates share one bounded bootstrap phase before controller readiness"
+else
+    fail "candidate bootstrap can consume controller readiness or escape its fixed identity and deadline"
 fi
 
 if grep -Fq 'FIVEGPN_EXPECTED_RELEASE_TAG' "$ACCEPTANCE" \
