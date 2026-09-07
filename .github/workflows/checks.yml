@@ -34,7 +34,24 @@ jobs:
         run: |
           sudo bash tests/test_cert_role_ctl.sh
           sudo bash tests/test_cert_role_candidate_recovery.sh
-          sudo setpriv --reuid=10001 --regid=10001 --clear-groups bash tests/test_cert_role_candidate_recovery.sh
+      - name: Container UID certificate-role recovery gate
+        run: |
+          set -euo pipefail
+          # The container UID must read the tested commit without depending on
+          # the runner checkout's traversal or source-file permissions.
+          workspace="$(mktemp -d /tmp/5gpn-cert-role-ci.XXXXXX)"
+          cleanup_recovery_workspace() {
+            sudo rm -f -- "$workspace/tests/test_cert_role_candidate_recovery.sh" \
+              "$workspace/scripts/publication-fs.sh" "$workspace/scripts/cert-role-ctl.sh"
+            sudo rmdir -- "$workspace/tests" "$workspace/scripts" "$workspace"
+          }
+          trap cleanup_recovery_workspace EXIT
+          install -d -m 0755 "$workspace/tests" "$workspace/scripts"
+          install -m 0644 tests/test_cert_role_candidate_recovery.sh "$workspace/tests/"
+          install -m 0644 scripts/publication-fs.sh scripts/cert-role-ctl.sh "$workspace/scripts/"
+          sudo chown 10001:10001 "$workspace"
+          sudo setpriv --reuid=10001 --regid=10001 --clear-groups \
+            bash "$workspace/tests/test_cert_role_candidate_recovery.sh"
       - name: Root configure runtime gates
         run: |
           sudo bash tests/test_configure_runtime_gate.sh
